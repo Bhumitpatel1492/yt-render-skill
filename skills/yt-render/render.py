@@ -32,7 +32,7 @@ Spec (JSON):
   ]
 }
 """
-import argparse, asyncio, json, math, os, random, shutil, subprocess, sys, tempfile, wave
+import argparse, asyncio, hashlib, json, math, os, random, shutil, subprocess, sys, tempfile, time, unicodedata, urllib.parse, urllib.request, wave
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
@@ -48,6 +48,7 @@ PALETTES = {  # (base dark, light A, light B, accent)
     "blood":  ((10, 3, 4),   (190, 20, 30),  (70, 5, 15),    (255, 90, 90)),
 }
 ACTIVE = (255, 216, 77)
+PUNCT = ".!?,;:\u0964\u0965"
 
 
 def font_path(style):
@@ -56,6 +57,8 @@ def font_path(style):
                   "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"],
         "bold": ["/usr/share/fonts/opentype/inter/InterDisplay-ExtraBold.otf",
                  "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"],
+        "deva": ["/usr/share/fonts/truetype/noto/NotoSansDevanagari-Bold.ttf",
+                 "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf"],
     }[style]
     for c in cands:
         if os.path.exists(c):
@@ -80,14 +83,19 @@ async def _tts(text, voice, rate, mp3):
     return words
 
 
-def tts(text, voice, rate, mp3):
-    for attempt in range(3):
-        try:
-            return asyncio.run(_tts(text, voice, rate, mp3))
-        except Exception as e:  # network hiccup
-            if attempt == 2:
-                raise
-            print("  tts retry:", e, file=sys.stderr)
+def tts(text, voice, rate, mp3, fallbacks=()):
+    last = None
+    for v in (voice,) + tuple(fallbacks):
+        for attempt in range(4):
+            try:
+                words = asyncio.run(_tts(text, v, rate, mp3))
+                if os.path.getsize(mp3) > 0:
+                    return words
+            except Exception as e:  # network hiccup or voice unavailable
+                last = e
+            print(f"  tts retry ({v}, attempt {attempt + 1}): {last}", file=sys.stderr)
+            time.sleep(2 + attempt * 3)
+    raise RuntimeError(f"text-to-speech failed: {last}")
 
 
 def attach_punct(words, text):
@@ -99,7 +107,7 @@ def attach_punct(words, text):
         for k in range(j, min(j + 4, len(toks))):
             if nw and nw in norm(toks[k]):
                 tail = toks[k].rstrip("\"'”’)")
-                if tail[-1:] in ".!?,;:" and not w["w"].endswith(tail[-1:]):
+                if tail[-1:] in PUNCT and not w["w"].endswith(tail[-1:]):
                     w["w"] += tail[-1]
                 j = k + 1
                 break
@@ -121,7 +129,7 @@ def build_audio(spec, tmp):
     parts.append(sil)
     for i, sc in enumerate(spec["scenes"]):
         mp3 = os.path.join(tmp, f"s{i}.mp3"); wav = os.path.join(tmp, f"s{i}.wav")
-        words = tts(sc["text"], voice, rate, mp3)
+        words = tts(sc["text"], voice, rate, mp3, tuple(spec.get("voice_fallbacks", [])))
         subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", mp3, "-ar", "48000", "-ac", "1", wav], check=True)
         d = wav_dur(wav)
         attach_punct(words, sc["text"])
@@ -194,7 +202,7 @@ def chunk_words(words, max_words, max_chars):
     for w in words:
         cur.append(w)
         txt = " ".join(x["w"] for x in cur)
-        end_punct = w["w"][-1:] in ".!?,;:"
+        end_punct = w["w"][-1:] in PUNCT
         if len(cur) >= max_words or len(txt) >= max_chars or end_punct:
             chunks.append(cur); cur = []
     if cur:
@@ -203,22 +211,29 @@ def chunk_words(words, max_words, max_chars):
 
 
 def norm(s):
-    return "".join(ch for ch in s.lower() if ch.isalnum())
+    return "".join(ch for ch in s.lower() if unicodedata.category(ch)[0] in "LMN")
+
+
+def is_deva(text):
+    return any("\u0900" <= ch <= "\u097f" for ch in text)
 
 
 class Layout:
-    def __init__(self, W, H, fmt):
-        self.W, self.H, self.fmt = W, H, fmt
+    def __init__(self, W, H, fmt, hindi=False):
+        self.W, self.H, self.fmt, self.hindi = W, H, fmt, hindi
         s = W / 1080 if fmt == "short" else H / 1080
-        self.size = int((92 if fmt == "short" else 74) * s)
-        self.font = ImageFont.truetype(font_path("black"), self.size)
-        self.kfont = ImageFont.truetype(font_path("black"), int(self.size * 1.5))
+        self.size = int((92 if fmt == "short" else 74) * s * (1.12 if hindi else 1))
+        self.face = font_path("deva" if hindi else "black")
+        self.font = ImageFont.truetype(self.face, self.size)
+        self.kfont = ImageFont.truetype(self.face, int(self.size * 1.5))
         self.sfont = ImageFont.truetype(font_path("bold"), int(self.size * 0.5))
         self.maxw = int(W * (0.84 if fmt == "short" else 0.8))
         self.stroke = max(3, self.size // 14)
         self.cache = {}
 
-    def render_chunk(self, key, words, active, emph, accent, upper=True):
+    def render_chunk(self, key, words, active, emph, accent, upper=None):
+        if upper is None:
+            upper = not self.hindi
         ck = (key, active)
         if ck in self.cache:
             return self.cache[ck]
@@ -234,7 +249,7 @@ class Layout:
             cur.append(i); cw += add
         if cur:
             lines.append(cur)
-        lh = int(self.size * 1.18)
+        lh = int(self.size * (1.45 if self.hindi else 1.18))
         h = lh * len(lines) + self.stroke * 4
         img = Image.new("RGBA", (self.W, h), (0, 0, 0, 0))
         d = ImageDraw.Draw(img)
@@ -325,6 +340,199 @@ class Background:
         return self.images[path]
 
 
+# ---------------------------------------------------------------- graphics
+ICON_DIR = os.path.expanduser("~/.cache/yt-render/twemoji")
+
+
+def ensure_icons():
+    if os.path.isdir(ICON_DIR) and len(os.listdir(ICON_DIR)) > 100:
+        return True
+    try:
+        tmp = tempfile.mkdtemp()
+        subprocess.run(["npm", "pack", "@twemoji/svg@15.0.0", "-q"], cwd=tmp, check=True,
+                       capture_output=True, timeout=180)
+        subprocess.run(["tar", "xzf", "twemoji-svg-15.0.0.tgz"], cwd=tmp, check=True)
+        os.makedirs(os.path.dirname(ICON_DIR), exist_ok=True)
+        shutil.move(os.path.join(tmp, "package"), ICON_DIR)
+        return True
+    except Exception as e:
+        print("  icons unavailable:", e, file=sys.stderr)
+        return False
+
+
+def icon_file(emoji):
+    cps = [f"{ord(c):x}" for c in emoji if ord(c) != 0xFE0F]
+    for name in ("-".join(cps), cps[0] if cps else ""):
+        p = os.path.join(ICON_DIR, name + ".svg")
+        if name and os.path.exists(p):
+            return p
+    return None
+
+
+def fetch_ai_image(prompt, W, H, tmp, seed):
+    """Optional free AI illustration (pollinations.ai). Returns a local path or None."""
+    w, h = (768, 1344) if H > W else (1344, 768)
+    url = ("https://image.pollinations.ai/prompt/" + urllib.parse.quote(prompt) +
+           f"?width={w}&height={h}&nologo=true&seed={seed}")
+    out = os.path.join(tmp, "img_" + hashlib.md5(prompt.encode()).hexdigest()[:10] + ".jpg")
+    for attempt in range(4):
+        try:
+            with urllib.request.urlopen(url, timeout=120) as r:
+                data = r.read()
+            if data[:3] == b"\xff\xd8\xff" or data[:4] == b"\x89PNG":
+                open(out, "wb").write(data)
+                return out
+        except Exception as e:
+            print("  ai image retry:", str(e)[:80], file=sys.stderr)
+        time.sleep(10 + attempt * 10)
+    print("  ai image skipped:", prompt[:50], file=sys.stderr)
+    return None
+
+
+def overshoot(x):
+    x = max(0.0, min(1.0, x))
+    c1, c3 = 1.9, 2.9
+    return 1 + c3 * (x - 1) ** 3 + c1 * (x - 1) ** 2
+
+
+class Graphics:
+    """Animated icons (Twemoji, CC-BY 4.0) and motion graphics drawn above the captions."""
+
+    def __init__(self, W, H, fmt):
+        self.W, self.H, self.fmt = W, H, fmt
+        self.ok = ensure_icons()
+        self.cache = {}
+        self.base = int(min(W, H) * (0.30 if fmt == "short" else 0.24))
+        self.cy = H * (0.30 if fmt == "short" else 0.36)
+
+    def icon(self, emoji, size):
+        key = (emoji, size)
+        if key not in self.cache:
+            path = icon_file(emoji) if self.ok else None
+            if not path:
+                self.cache[key] = None
+            else:
+                import cairosvg, io
+                png = cairosvg.svg2png(url=path, output_width=size, output_height=size)
+                im = Image.open(io.BytesIO(png)).convert("RGBA")
+                sh = im.split()[3].filter(ImageFilter.GaussianBlur(size // 18))
+                shadow = Image.new("RGBA", im.size, (0, 0, 0, 0))
+                shadow.putalpha(sh.point(lambda a: int(a * .6)))
+                pad = Image.new("RGBA", (size + size // 6, size + size // 6), (0, 0, 0, 0))
+                pad.alpha_composite(shadow, (size // 10, size // 8))
+                pad.alpha_composite(im, (size // 12, size // 12))
+                self.cache[key] = pad
+        return self.cache[key]
+
+    def glow(self, d, cx, cy, r, acc, st):
+        for k in range(3):
+            ph = (st * 0.8 + k / 3) % 1
+            rr = r * (0.9 + ph * 0.9)
+            a = int(120 * (1 - ph))
+            w = max(2, int(r * 0.04))
+            d.ellipse((cx - rr, cy - rr, cx + rr, cy + rr), outline=acc + (a,), width=w)
+
+    def rays(self, layer, cx, cy, r, acc, st):
+        d = ImageDraw.Draw(layer)
+        n = 12
+        for i in range(n):
+            a0 = st * 0.25 + i * 2 * math.pi / n
+            pts = [(cx, cy),
+                   (cx + math.cos(a0 - 0.08) * r * 3, cy + math.sin(a0 - 0.08) * r * 3),
+                   (cx + math.cos(a0 + 0.08) * r * 3, cy + math.sin(a0 + 0.08) * r * 3)]
+            d.polygon(pts, fill=acc + (16,))
+
+    def timer(self, d, cx, cy, r, acc, st, dur, seconds, lay):
+        p = min(1.0, st / max(0.5, dur - 0.3))
+        left = max(0, math.ceil(seconds * (1 - p)))
+        w = max(6, int(r * 0.12))
+        d.ellipse((cx - r, cy - r, cx + r, cy + r), outline=(255, 255, 255, 60), width=w)
+        d.arc((cx - r, cy - r, cx + r, cy + r), -90, -90 + 360 * (1 - p), fill=acc + (255,), width=w)
+        f = ImageFont.truetype(font_path("black"), int(r * 0.9))
+        txt = str(left)
+        tw = f.getlength(txt)
+        d.text((cx - tw / 2, cy - r * 0.55), txt, font=f, fill=(255, 255, 255, 255),
+               stroke_width=max(2, w // 3), stroke_fill=(0, 0, 0, 200))
+
+    def counter(self, d, cx, cy, r, acc, st, dur, g):
+        p = ease(st / max(0.5, dur * 0.7))
+        v = g.get("from", 0) + (g.get("to", 100) - g.get("from", 0)) * p
+        txt = f"{g.get('prefix', '')}{int(round(v))}{g.get('suffix', '')}"
+        f = ImageFont.truetype(font_path("black"), int(r * 1.0))
+        tw = f.getlength(txt)
+        d.text((cx - tw / 2, cy - r * 0.6), txt, font=f, fill=acc + (255,),
+               stroke_width=max(3, int(r * 0.05)), stroke_fill=(0, 0, 0, 220))
+        bw = r * 2.4
+        d.rounded_rectangle((cx - bw / 2, cy + r * 0.65, cx + bw / 2, cy + r * 0.8), radius=int(r * .07),
+                            fill=(255, 255, 255, 50))
+        d.rounded_rectangle((cx - bw / 2, cy + r * 0.65, cx - bw / 2 + bw * p, cy + r * 0.8),
+                            radius=int(r * .07), fill=acc + (255,))
+
+    def steps(self, d, cx, cy, r, acc, st, dur, g, lay):
+        items = g.get("items", [])
+        n = len(items)
+        if not n:
+            return
+        f = ImageFont.truetype(lay.face, int(r * 0.32))
+        y0 = cy - (n * r * 0.5) / 2
+        for i, it in enumerate(items):
+            p = ease((st - i * min(0.6, dur / (n + 1))) / 0.35)
+            if p <= 0:
+                continue
+            y = y0 + i * r * 0.5
+            x = cx - r * 1.5 + (1 - p) * -60
+            a = int(255 * p)
+            d.ellipse((x, y, x + r * 0.32, y + r * 0.32), fill=acc + (a,))
+            d.text((x + r * 0.45, y - r * 0.04), it, font=f, fill=(255, 255, 255, a),
+                   stroke_width=2, stroke_fill=(0, 0, 0, a))
+
+    def draw(self, frame, sc, st, dur, acc, lay):
+        icons = sc.get("icons") or []
+        g = sc.get("graphic")
+        if not icons and not g:
+            return frame
+        layer = Image.new("RGBA", (self.W, self.H), (0, 0, 0, 0))
+        cx, cy, r = self.W / 2, self.cy, self.base / 2
+        fade_out = 1 - ease((st - (dur - 0.25)) / 0.25)
+        if sc.get("rays", True):
+            self.rays(layer, cx, cy, r, acc, st)
+        d = ImageDraw.Draw(layer)
+        if g:
+            typ = g.get("type")
+            if typ == "timer":
+                self.glow(d, cx, cy, r * 1.05, acc, st)
+                self.timer(d, cx, cy, r, acc, st, dur, g.get("seconds", 10), lay)
+            elif typ == "counter":
+                self.counter(d, cx, cy, r, acc, st, dur, g)
+            elif typ == "steps":
+                self.steps(d, cx, cy, r, acc, st, dur, g, lay)
+        if icons and not (g and g.get("type") in ("timer", "counter", "steps")):
+            n = len(icons[:3])
+            size = int(self.base * (1.0 if n == 1 else 0.72 if n == 2 else 0.58))
+            gap = size * 1.15
+            self.glow(d, cx, cy, size * 0.62, acc, st)
+            for i, em in enumerate(icons[:3]):
+                im = self.icon(em, size)
+                if im is None:
+                    continue
+                p = overshoot((st - i * 0.18) / 0.45)
+                if p <= 0.01:
+                    continue
+                z = max(0.05, p)
+                bob = math.sin(st * 2.2 + i) * size * 0.04
+                rot = math.sin(st * 1.3 + i * 2) * 6
+                w = max(4, int(im.width * z))
+                tile = im.resize((w, w), Image.BICUBIC).rotate(rot, resample=Image.BICUBIC, expand=True)
+                x = int(cx + (i - (n - 1) / 2) * gap - tile.width / 2)
+                y = int(cy + bob - tile.height / 2)
+                layer.alpha_composite(tile, (max(0, x), max(0, y)))
+        if fade_out < 1:
+            layer.putalpha(layer.split()[3].point(lambda v: int(v * max(0, fade_out))))
+        fr = frame.convert("RGBA")
+        fr.alpha_composite(layer)
+        return fr.convert("RGB")
+
+
 _BD = {}
 
 
@@ -332,10 +540,11 @@ def backdrop_word(frame, txt, st, W, H, acc, lay):
     key = (txt, W)
     if key not in _BD:
         size = int(H * 0.22) if W < H else int(H * 0.38)
-        f = ImageFont.truetype(font_path("black"), size)
+        face = lay.face
+        f = ImageFont.truetype(face, size)
         tw = f.getlength(txt)
         if tw > W * 1.6:
-            f = ImageFont.truetype(font_path("black"), int(size * W * 1.6 / tw)); tw = f.getlength(txt)
+            f = ImageFont.truetype(face, int(size * W * 1.6 / tw)); tw = f.getlength(txt)
         im = Image.new("RGBA", (int(tw) + 20, int(f.size * 1.3)), (0, 0, 0, 0))
         ImageDraw.Draw(im).text((10, 0), txt, font=f, fill=acc + (34,))
         _BD.clear(); _BD[key] = im
@@ -371,7 +580,12 @@ def render(spec, out, preview=False):
         voice_wav, tl, dur = build_audio(spec, tmp)
         if preview:
             dur = min(dur, 15)
-        lay = Layout(W, H, fmt)
+        hindi = spec.get("lang") == "hi" or any(is_deva(sc["text"]) for sc in spec["scenes"])
+        lay = Layout(W, H, fmt, hindi)
+        gfx = Graphics(W, H, fmt)
+        for sc in spec["scenes"]:
+            if sc.get("image_prompt") and not sc.get("image"):
+                sc["image"] = fetch_ai_image(sc["image_prompt"], W, H, tmp, spec.get("seed", 7))
         bg = Background(W, H)
         maxw, maxc = (3, 18) if fmt == "short" else (6, 38)
         caps = []  # (t0, t1, words, scene)
@@ -416,18 +630,21 @@ def render(spec, out, preview=False):
             frame = bg.frame(t, prev_pal if mix < 1 else pal, pal if mix < 1 else None,
                              mix if mix < 1 else 0, img, t - s["start"])
             # giant faded backdrop word, slow zoom
-            bw_txt = (sc.get("backdrop") or (sc.get("emphasis") or [""])[0]).upper()
+            bw_txt = (sc.get("backdrop") or (sc.get("emphasis") or [""])[0])
+            bw_txt = bw_txt if lay.hindi else bw_txt.upper()
             if bw_txt:
                 frame = backdrop_word(frame, bw_txt, t - s["start"], W, H, PALETTES[pal][3], lay)
+            # icons + motion graphics
+            frame = gfx.draw(frame, sc, t - s["start"], s["end"] - s["start"], PALETTES[pal][3], lay)
             # kicker card
             if sc.get("kicker") and s["start"] <= t < s["voice_start"] + 0.15:
                 p = ease((t - s["start"]) / 0.35)
                 out_a = 1 - ease((t - s["voice_start"] + 0.15) / 0.3) if t > s["voice_start"] - 0.15 else 1
-                txt = sc["kicker"].upper()
+                txt = sc["kicker"] if lay.hindi else sc["kicker"].upper()
                 f = lay.kfont
                 tw = f.getlength(txt)
                 if tw > W * 0.9:
-                    f = ImageFont.truetype(font_path("black"), int(lay.kfont.size * W * 0.9 / tw))
+                    f = ImageFont.truetype(lay.face, int(lay.kfont.size * W * 0.9 / tw))
                     tw = f.getlength(txt)
                 layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
                 d = ImageDraw.Draw(layer)
@@ -462,7 +679,7 @@ def render(spec, out, preview=False):
                         layer = layer.resize((lw2, lh2), Image.BILINEAR).crop(
                             ((lw2 - W) // 2, 0, (lw2 - W) // 2 + W, lh2))
                 if fmt == "short":
-                    cy = int(H * 0.5 - layer.height / 2)
+                    cy = int(H * 0.60 - layer.height / 2)
                 else:
                     cy = int(H * 0.80 - layer.height / 2)
                 cy += int((1 - p) * lay.size * 0.35)

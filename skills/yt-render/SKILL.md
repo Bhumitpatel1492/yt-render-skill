@@ -22,7 +22,15 @@ Pillow + numpy, and `pip install edge-tts`. The voice service needs network acce
      first one becomes the giant faded backdrop word (override with `backdrop`).
    - `kicker`: optional title card before the scene ("RULE #1", "THE 2-MINUTE RULE"). Use for list
      items and section starts, not more than once every ~20 s.
+   - `icons`: 1-3 emoji that match the line (📱 ⏱️ 🧠 📚 🚪 ✅ 🔥 💤 🏃 🎯 ...). They are drawn as
+     Twemoji graphics (CC-BY 4.0) that pop in, float and glow above the captions. Give most scenes an icon
+     or a graphic, and change it every scene so the screen keeps moving.
+   - `graphic`: an animated motion graphic instead of icons: `{"type":"timer","seconds":10}` (countdown
+     ring), `{"type":"counter","from":0,"to":50,"suffix":"x"}` (count-up with progress bar), or
+     `{"type":"steps","items":["...","..."]}` (a list that builds line by line).
    - `image`: optional local background image path (AI-generated or licensed). Blended and slowly zoomed.
+   - `image_prompt`: optional prompt for a free AI illustration from image.pollinations.ai (no key). It is
+     often overloaded; when it fails the scene simply keeps the animated background.
 3. Write the spec JSON (schema at the top of `render.py`) and render:
 
        python3 -I render.py spec.json -o video.mp4 --preview   # 15 s, half-res check
@@ -32,6 +40,17 @@ Pillow + numpy, and `pip install edge-tts`. The voice service needs network acce
    video about 30 minutes). Text-to-speech adds about 10 s per scene.
 4. Check it: grab 4-5 frames with `ffmpeg -ss <t> -i video.mp4 -frames:v 1 f.png`, look at them,
    and fix any caption that overflows or a colour that hides the text before calling it done.
+
+## Hindi
+
+Set `"lang": "hi"` and write `text` in Devanagari. Use `"voice": "hi-IN-MadhurNeural"` with
+`"voice_fallbacks": ["hi-IN-SwaraNeural"]` (Madhur sometimes drops a request; the renderer retries).
+Hindi needs the Noto Devanagari font: `apt-get install -y fonts-noto-core`. Captions are not
+upper-cased. Hindi runs about 30% longer than English for the same script, so write Shorts at
+80-100 words.
+
+Icons need `pip install cairosvg`; the Twemoji set is fetched once with `npm pack @twemoji/svg`.
+Credit Twemoji in the video description: "Icons: Twemoji by Twitter, CC-BY 4.0".
 
 ## Voices
 
