@@ -3,9 +3,18 @@
   "file": "2026-12-09/2026-12-09-short-1-das-second.mp4",
   "url": "https://raw.githubusercontent.com/Bhumitpatel1492/yt-render-skill/videos/2026-12-09/2026-12-09-short-1-das-second.mp4",
   "type": "short",
-  "publish_at": "2026-12-09T13:00:00+05:30",
+  "publish_at": "2026-12-10T13:00:00+05:30",
   "status": "scheduled",
   "video_id": "LtaKegpUt88"
+ },
+ {
+  "file": "2026-12-09/2026-12-09-long-1-aalsi-nahi-ho.mp4",
+  "url": "https://raw.githubusercontent.com/Bhumitpatel1492/yt-render-skill/videos/2026-12-09/2026-12-09-long-1-aalsi-nahi-ho.mp4",
+  "type": "long",
+  "publish_at": "2026-12-09T18:30:00+05:30",
+  "status": "reserved",
+  "note": "Uploaded by the main setup session at 13:35 IST on 2026-12-09; do not upload this item. Owner wants the long video published first, then Short 1 (10 Dec 13:00), then Short 2 (10 Dec 21:00).",
+  "video_id": null
  },
  {
   "file": "2026-12-09/2026-12-09-short-2-epictetus.mp4",
@@ -21,7 +30,7 @@
    "self improvement",
    "shorts"
   ],
-  "publish_at": "2026-12-09T21:00:00+05:30",
+  "publish_at": "2026-12-10T21:00:00+05:30",
   "status": "queued",
   "video_id": null
  }
