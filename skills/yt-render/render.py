@@ -710,10 +710,28 @@ def render(spec, out, preview=False):
         ff.stdin.close()
         if ff.wait() != 0:
             sys.exit("ffmpeg failed")
+        shrink(out, float(spec.get("max_mb", 95)), dur, tmp)
         print(json.dumps({"out": out, "duration_s": round(dur, 2), "size": f"{W}x{H}",
+                          "mb": round(os.path.getsize(out) / 1e6, 1),
                           "scenes": len(tl)}))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def shrink(out, max_mb, dur, tmp):
+    """Two-pass re-encode when the file is over max_mb (YouTube upload via URL caps at 100 MB)."""
+    if os.path.getsize(out) <= max_mb * 1e6:
+        return
+    kbps = int(max_mb * 8e3 * 0.96 / dur) - 160
+    print(f"  shrinking to ~{max_mb} MB ({kbps} kbps video)", file=sys.stderr)
+    tmpv = os.path.join(tmp, "shrunk.mp4")
+    log = os.path.join(tmp, "x264pass")
+    base = ["ffmpeg", "-v", "error", "-y", "-i", out, "-c:v", "libx264", "-preset", "medium",
+            "-b:v", f"{kbps}k", "-pix_fmt", "yuv420p", "-passlogfile", log]
+    subprocess.run(base + ["-pass", "1", "-an", "-f", "null", "/dev/null"], check=True)
+    subprocess.run(base + ["-pass", "2", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", tmpv],
+                   check=True)
+    shutil.move(tmpv, out)
 
 
 def main():
